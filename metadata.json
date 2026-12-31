@@ -1,0 +1,6 @@
+{
+  "name": "TimeBucks Selenium Scraper Studio",
+  "description": "Trình tạo dự án Python & Selenium hoàn chỉnh và công cụ kiểm thử CSS selector để trích xuất danh sách nhiệm vụ từ TimeBucks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
