@@ -6,3 +6,13 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Python scraper runtime & private session data (NEVER commit to public repos)
+.venv/
+__pycache__/
+*.pyc
+chrome_profile/
+timebucks_scraper/chrome_profile/
+cookies.json
+timebucks_scraper/cookies.json
+timebucks_scraper/output/debug_html/

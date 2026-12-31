@@ -152,6 +152,7 @@ function generateAuthPy(): string {
 
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -183,14 +184,27 @@ def save_cookies(driver, cookies_path: Path) -> None:
     logger.info("Đã lưu %d cookie vào %s", len(cookies), cookies_path)
 
 
+def _read_cookies_source(settings: ScraperSettings):
+    """Đọc danh sách cookie từ biến môi trường TIMEBUCKS_COOKIES_JSON hoặc tệp cookies.json."""
+    env_cookies = os.environ.get("TIMEBUCKS_COOKIES_JSON", "").strip()
+    if env_cookies:
+        logger.info("Đang nạp cookie từ biến môi trường TIMEBUCKS_COOKIES_JSON")
+        return json.loads(env_cookies)
+
+    cookies_path = Path(settings.cookies_file)
+    if cookies_path.exists():
+        return json.loads(cookies_path.read_text(encoding="utf-8"))
+
+    logger.warning("Không tìm thấy tệp cookie tại %s", cookies_path)
+    return None
+
+
 def load_cookies(driver, settings: ScraperSettings) -> bool:
     """Nạp cookie đã lưu vào miền timebucks.com trước khi truy cập trang nhiệm vụ."""
-    cookies_path = Path(settings.cookies_file)
-    if not cookies_path.exists():
-        logger.warning("Không tìm thấy tệp cookie tại %s", cookies_path)
+    raw_cookies = _read_cookies_source(settings)
+    if not raw_cookies:
         return False
 
-    raw_cookies = json.loads(cookies_path.read_text(encoding="utf-8"))
     driver.get(settings.base_url)
     time.sleep(2)
 
@@ -219,7 +233,7 @@ def load_cookies(driver, settings: ScraperSettings) -> bool:
 
 def ensure_authenticated(driver, settings: ScraperSettings) -> None:
     """Đảm bảo phiên trình duyệt đã đăng nhập và mở đúng trang nhiệm vụ TimeBucks."""
-    if settings.auth_mode == "cookies":
+    if settings.auth_mode == "cookies" or os.environ.get("TIMEBUCKS_COOKIES_JSON", "").strip():
         load_cookies(driver, settings)
 
     logger.info("Đang mở trang mục tiêu: %s", settings.target_url)
@@ -484,7 +498,7 @@ logger = logging.getLogger(__name__)
 
 
 def export_tasks(tasks: List[TimeBucksTask], settings: ScraperSettings) -> List[Path]:
-    """Lưu danh sách nhiệm vụ theo định dạng đã chọn và trả về danh sách tệp."""
+    """Lưu danh sách nhiệm vụ theo định dạng đã chọn và cập nhật bản tasks_latest.*."""
     output_dir = Path(settings.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -492,16 +506,17 @@ def export_tasks(tasks: List[TimeBucksTask], settings: ScraperSettings) -> List[
     written_files: List[Path] = []
 
     if settings.export_format in ("json", "both"):
+        payload = json.dumps(rows, indent=2, ensure_ascii=False)
         json_path = output_dir / f"timebucks_tasks_{timestamp}.json"
-        json_path.write_text(
-            json.dumps(rows, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        written_files.append(json_path)
-        logger.info("Đã xuất JSON: %s", json_path)
+        latest_json = output_dir / "tasks_latest.json"
+        json_path.write_text(payload, encoding="utf-8")
+        latest_json.write_text(payload, encoding="utf-8")
+        written_files.extend([json_path, latest_json])
+        logger.info("Đã xuất JSON: %s (và %s)", json_path, latest_json)
 
     if settings.export_format in ("csv", "both"):
         csv_path = output_dir / f"timebucks_tasks_{timestamp}.csv"
+        latest_csv = output_dir / "tasks_latest.csv"
         fieldnames = (
             list(rows[0].keys())
             if rows
@@ -519,23 +534,100 @@ def export_tasks(tasks: List[TimeBucksTask], settings: ScraperSettings) -> List[
             ]
         )
         # Dùng utf-8-sig để mở trực tiếp trên Microsoft Excel không bị lỗi tiếng Việt
-        with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(rows)
-        written_files.append(csv_path)
-        logger.info("Đã xuất CSV: %s", csv_path)
+        for target_csv in (csv_path, latest_csv):
+            with target_csv.open("w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+        written_files.extend([csv_path, latest_csv])
+        logger.info("Đã xuất CSV: %s (và %s)", csv_path, latest_csv)
 
     if settings.export_format == "excel":
         import pandas as pd
 
         xlsx_path = output_dir / f"timebucks_tasks_{timestamp}.xlsx"
+        latest_xlsx = output_dir / "tasks_latest.xlsx"
         df = pd.DataFrame(rows)
         df.to_excel(xlsx_path, index=False, engine="openpyxl")
-        written_files.append(xlsx_path)
-        logger.info("Đã xuất Excel: %s", xlsx_path)
+        df.to_excel(latest_xlsx, index=False, engine="openpyxl")
+        written_files.extend([xlsx_path, latest_xlsx])
+        logger.info("Đã xuất Excel: %s (và %s)", xlsx_path, latest_xlsx)
 
     return written_files
+`;
+}
+
+function generateGitPusherPy(): string {
+  return `"""Tự động git add, commit và push các tệp nhiệm vụ đã quét lên GitHub."""
+
+from datetime import datetime, timezone
+import logging
+from pathlib import Path
+import subprocess
+from typing import Iterable, Optional
+
+logger = logging.getLogger(__name__)
+
+
+def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def find_git_root(start_path: Path) -> Optional[Path]:
+    """Tìm thư mục gốc của kho lưu trữ Git."""
+    result = _run_git(["rev-parse", "--show-toplevel"], cwd=start_path)
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip())
+    return None
+
+
+def push_task_files_to_git(
+    files: Iterable[Path],
+    commit_message: Optional[str] = None,
+    remote: str = "origin",
+) -> bool:
+    """Chỉ stage các tệp kết quả nhiệm vụ (không bao giờ add cookie/profile) rồi commit & push."""
+    resolved_files = [Path(f).resolve() for f in files if Path(f).exists()]
+    if not resolved_files:
+        logger.warning("Không có tệp kết quả nào để push lên Git.")
+        return False
+
+    repo_root = find_git_root(resolved_files[0].parent)
+    if repo_root is None:
+        raise RuntimeError(
+            "Thư mục hiện tại không nằm trong một Git repository. "
+            "Hãy clone repo từ GitHub trước khi dùng --push-git."
+        )
+
+    rel_paths = [str(f.relative_to(repo_root)) for f in resolved_files]
+    add_res = _run_git(["add", "--", *rel_paths], cwd=repo_root)
+    if add_res.returncode != 0:
+        raise RuntimeError(f"git add thất bại: {add_res.stderr.strip()}")
+
+    diff_res = _run_git(["diff", "--cached", "--quiet"], cwd=repo_root)
+    if diff_res.returncode == 0:
+        logger.info("Danh sách nhiệm vụ không có thay đổi mới so với commit gần nhất.")
+        return False
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    message = commit_message or f"chore(tasks): update TimeBucks tasks ({timestamp})"
+
+    commit_res = _run_git(["commit", "-m", message], cwd=repo_root)
+    if commit_res.returncode != 0:
+        raise RuntimeError(f"git commit thất bại: {commit_res.stderr.strip()}")
+
+    push_res = _run_git(["push", remote, "HEAD"], cwd=repo_root)
+    if push_res.returncode != 0:
+        raise RuntimeError(f"git push thất bại: {push_res.stderr.strip()}")
+
+    logger.info("Đã commit và push %d tệp nhiệm vụ lên %s.", len(rel_paths), remote)
+    return True
 `;
 }
 
@@ -550,6 +642,7 @@ from auth import ensure_authenticated
 from config import ScraperSettings
 from driver_factory import create_driver
 from exporter import export_tasks
+from git_pusher import push_task_files_to_git
 from scraper import TimeBucksTaskScraper
 
 
@@ -582,6 +675,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--headless",
         action="store_true",
         help="Bật chế độ chạy ẩn trình duyệt (chỉ nên dùng sau khi đã đăng nhập).",
+    )
+    parser.add_argument(
+        "--push-git",
+        action="store_true",
+        help="Tự động commit và push tệp tasks_latest.* lên GitHub sau khi quét xong.",
+    )
+    parser.add_argument(
+        "--commit-message",
+        type=str,
+        default=None,
+        help="Nội dung commit tùy chỉnh khi dùng kèm --push-git.",
     )
     parser.add_argument(
         "--verbose",
@@ -622,6 +726,15 @@ def main() -> int:
         print(f"\\nHoàn tất! Đã lấy được {len(tasks)} nhiệm vụ.")
         for file_path in output_files:
             print(f"  - Tệp kết quả: {file_path}")
+
+        if args.push_git:
+            latest_files = [p for p in output_files if p.name.startswith("tasks_latest.")]
+            pushed = push_task_files_to_git(
+                latest_files or output_files,
+                commit_message=args.commit_message,
+            )
+            if pushed:
+                print("  - Đã tự động commit & push danh sách nhiệm vụ lên GitHub!")
         return 0
     except KeyboardInterrupt:
         logging.info("Người dùng đã dừng chương trình.")
@@ -665,7 +778,7 @@ function generateReadmeMd(config: ScraperConfig): string {
     config.authMode === 'chrome_profile'
       ? 'Chrome Profile cục bộ (giữ phiên đăng nhập tự động)'
       : config.authMode === 'cookies'
-        ? 'Nạp Cookie từ cookies.json'
+        ? 'Nạp Cookie từ cookies.json hoặc TIMEBUCKS_COOKIES_JSON'
         : 'Đăng nhập thủ công & lưu cookie';
 
   return `# TimeBucks Tasks Scraper (Python + Selenium)
@@ -697,27 +810,31 @@ source .venv/bin/activate
 pip install -r requirements.txt
 \`\`\`
 
-## 2. Chạy chương trình
+## 2. Chạy chương trình & tự động push nhiệm vụ lên GitHub
 
 \`\`\`bash
+# Chạy quét nhiệm vụ bình thường
 python main.py
+
+# Quét xong và tự động git commit + git push tệp tasks_latest.* lên GitHub
+python main.py --push-git
 \`\`\`
 
 ### Tham số dòng lệnh hữu ích
 
 \`\`\`bash
-# Quét tối đa 10 trang và chỉ lấy nhiệm vụ từ $0.20 trở lên
-python main.py --max-pages 10 --min-payout 0.20
+# Quét tối đa 10 trang, lọc nhiệm vụ từ $0.20 trở lên và push lên GitHub
+python main.py --max-pages 10 --min-payout 0.20 --push-git
 
 # Chạy ẩn trình duyệt (chỉ dùng sau khi đã đăng nhập thành công lần đầu)
-python main.py --headless
+python main.py --headless --push-git
 \`\`\`
 
-## 3. Lưu ý quan trọng khi quét TimeBucks
+## 3. Lưu ý bảo mật & Cloudflare
 
-1. **Đăng nhập & Cloudflare**: Trang \`tasks_tasks\` yêu cầu tài khoản đã đăng nhập. Lần chạy đầu tiên hãy giữ \`headless = False\` để tự đăng nhập và vượt xác minh Cloudflare trên cửa sổ Chrome.
-2. **Tái sử dụng phiên**: Khi dùng \`chrome_profile\`, toàn bộ phiên đăng nhập được lưu tại \`${config.chromeProfileDir}\`, các lần chạy sau sẽ vào thẳng trang nhiệm vụ.
-3. **Cập nhật CSS Selector**: Nếu TimeBucks thay đổi giao diện HTML, mở tệp \`${config.outputDir}/debug_html/tasks_page_1.html\` hoặc nhấn F12 trên Chrome để kiểm tra lại các CSS selector trong \`config.py\`.
+1. **Không bao giờ commit \`cookies.json\` hoặc \`chrome_profile/\`** lên repository công khai (đã được chặn sẵn trong \`.gitignore\`).
+2. **Đăng nhập & Cloudflare**: Trang \`tasks_tasks\` yêu cầu tài khoản đã đăng nhập và có Cloudflare bảo vệ. Lần chạy đầu tiên hãy giữ \`headless = False\` để tự đăng nhập trên Chrome.
+3. **Chạy trên GitHub Actions**: Nếu dùng workflow \`.github/workflows/scrape_timebucks.yml\`, thêm Secret tên \`TIMEBUCKS_COOKIES_JSON\` trong **Settings -> Secrets and variables -> Actions** của repo (lưu ý IP datacenter của GitHub Actions có thể vẫn bị Cloudflare yêu cầu xác minh; chạy trên máy cá nhân với \`--push-git\` là ổn định nhất).
 `;
 }
 
@@ -726,7 +843,7 @@ export function generatePythonProject(config: ScraperConfig): GeneratedFile[] {
     {
       path: 'main.py',
       language: 'python',
-      description: 'Điểm chạy chính, đọc tham số CLI và điều phối luồng quét',
+      description: 'Điểm chạy chính, đọc tham số CLI (--push-git, --headless) và điều phối luồng quét',
       content: generateMainPy(),
     },
     {
@@ -744,7 +861,7 @@ export function generatePythonProject(config: ScraperConfig): GeneratedFile[] {
     {
       path: 'auth.py',
       language: 'python',
-      description: 'Quản lý đăng nhập thủ công, Cloudflare và lưu/nạp cookies.json',
+      description: 'Quản lý đăng nhập thủ công, Cloudflare và nạp cookie từ tệp hoặc biến môi trường',
       content: generateAuthPy(),
     },
     {
@@ -756,8 +873,14 @@ export function generatePythonProject(config: ScraperConfig): GeneratedFile[] {
     {
       path: 'exporter.py',
       language: 'python',
-      description: 'Xuất kết quả nhiệm vụ sang JSON, CSV (UTF-8 BOM) hoặc Excel',
+      description: 'Xuất kết quả nhiệm vụ sang JSON, CSV (UTF-8 BOM), Excel và bản tasks_latest.*',
       content: generateExporterPy(),
+    },
+    {
+      path: 'git_pusher.py',
+      language: 'python',
+      description: 'Tự động stage, commit và push tệp tasks_latest.* lên GitHub an toàn',
+      content: generateGitPusherPy(),
     },
     {
       path: 'requirements.txt',
@@ -768,7 +891,7 @@ export function generatePythonProject(config: ScraperConfig): GeneratedFile[] {
     {
       path: 'README.md',
       language: 'markdown',
-      description: 'Hướng dẫn cài đặt, chạy lệnh CLI và xử lý Cloudflare',
+      description: 'Hướng dẫn cài đặt, chạy lệnh --push-git và lưu ý Cloudflare',
       content: generateReadmeMd(config),
     },
   ];

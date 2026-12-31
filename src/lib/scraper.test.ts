@@ -14,7 +14,7 @@ import { buildZipArchive, crc32 } from './zipBuilder';
 import { validateScraperConfig } from './configStorage';
 import type { ParsedTask } from '../types/scraper';
 
-test('generatePythonProject produces all 8 expected project files', () => {
+test('generatePythonProject produces all 9 expected project files including git_pusher.py', () => {
   const files = generatePythonProject(DEFAULT_SCRAPER_CONFIG);
   const paths = files.map((f) => f.path);
   assert.deepEqual(paths, [
@@ -24,6 +24,7 @@ test('generatePythonProject produces all 8 expected project files', () => {
     'auth.py',
     'scraper.py',
     'exporter.py',
+    'git_pusher.py',
     'requirements.txt',
     'README.md',
   ]);
@@ -34,6 +35,12 @@ test('generatePythonProject produces all 8 expected project files', () => {
     /target_url: str = "https:\/\/timebucks\.com\/publishers\/index\.php\?pg=earn&tab=tasks_tasks"/,
   );
   assert.match(configPy.content, /auth_mode: str = "chrome_profile"/);
+
+  const mainPy = files.find((f) => f.path === 'main.py')!;
+  assert.match(mainPy.content, /--push-git/);
+
+  const authPy = files.find((f) => f.path === 'auth.py')!;
+  assert.match(authPy.content, /TIMEBUCKS_COOKIES_JSON/);
 });
 
 test('generatePythonProject switches engine, auth mode, and export dependencies accurately', () => {
@@ -197,6 +204,6 @@ test('buildZipArchive produces a valid PKZIP buffer with local, central, and EOC
   assert.equal(view.getUint32(0, true), 0x04034b50);
   // Ends with 22-byte EOCD signature PK\x05\x06
   assert.equal(view.getUint32(bytes.length - 22, true), 0x06054b50);
-  // Entry count matches 8 files
-  assert.equal(view.getUint16(bytes.length - 12, true), 8);
+  // Entry count matches 9 files
+  assert.equal(view.getUint16(bytes.length - 12, true), 9);
 });
